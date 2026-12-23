@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -13,22 +14,16 @@ generated while Redis is active is cached and can be validated via the cache pat
 */
 func TestRefreshTokenGenerateAndValidateWithRedis(t *testing.T) {
 	skipIfShort(t)
-	a := setupTestAuth(t)
-	if !setupRedis(t, a) {
+	if !isRedisAvailable(t) {
 		t.Skip("Redis is not available")
 	}
+	a := setupTestAuth(t, withRedisOption(t), auth.WithRefreshToken(1*time.Hour, 32))
 
-	err := a.RefreshTokenInit(auth.RefreshTokenConfig{
-		Expiry:      1 * time.Hour,
-		TokenLength: 32,
-	})
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	userID := "redis-user-1@example.com"
+	if err := a.RegisterUser(context.Background(), userID, "TestP@ssword1!"); err != nil {
+		t.Fatalf("failed to register user: %v", err)
 	}
-
-	userID := "user_123"
-	_ = a.RegisterUser(userID, "password123")
-	token, err := a.GenerateRefreshToken(userID)
+	token, err := a.GenerateRefreshToken(context.Background(), userID)
 	if err != nil {
 		t.Fatalf("unexpected error generating token: %v", err)
 	}
@@ -37,7 +32,7 @@ func TestRefreshTokenGenerateAndValidateWithRedis(t *testing.T) {
 		t.Fatal("expected non-empty token")
 	}
 
-	validUserID, err := a.ValidateRefreshToken(token)
+	validUserID, err := a.ValidateRefreshToken(context.Background(), token)
 	if err != nil {
 		t.Fatalf("unexpected error validating token: %v", err)
 	}
@@ -53,26 +48,29 @@ removes it from both the database and the Redis cache.
 */
 func TestRefreshTokenRevokeWithRedis(t *testing.T) {
 	skipIfShort(t)
-	a := setupTestAuth(t)
-	if !setupRedis(t, a) {
+	if !isRedisAvailable(t) {
 		t.Skip("Redis is not available")
 	}
+	a := setupTestAuth(t, withRedisOption(t), auth.WithRefreshToken(1*time.Hour, 32))
 
-	_ = a.RefreshTokenInit(auth.RefreshTokenConfig{
-		Expiry:      1 * time.Hour,
-		TokenLength: 32,
-	})
+	userID := "redis-user-2@example.com"
+	if err := a.RegisterUser(context.Background(), userID, "TestP@ssword2!"); err != nil {
+		t.Fatalf("failed to register user: %v", err)
+	}
+	token, err := a.GenerateRefreshToken(context.Background(), userID)
+	if err != nil {
+		t.Fatalf("failed to generate token: %v", err)
+	}
+	if token == "" {
+		t.Fatal("expected non-empty token")
+	}
 
-	userID := "user_456"
-	_ = a.RegisterUser(userID, "password456")
-	token, _ := a.GenerateRefreshToken(userID)
-
-	err := a.RevokeRefreshToken(token)
+	err = a.RevokeRefreshToken(context.Background(), token)
 	if err != nil {
 		t.Fatalf("unexpected error revoking token: %v", err)
 	}
 
-	_, err = a.ValidateRefreshToken(token)
+	_, err = a.ValidateRefreshToken(context.Background(), token)
 	if err == nil {
 		t.Error("expected error for revoked token")
 	}
@@ -85,37 +83,40 @@ other users' tokens intact.
 */
 func TestRevokeAllUserRefreshTokensWithRedis(t *testing.T) {
 	skipIfShort(t)
-	a := setupTestAuth(t)
-	if !setupRedis(t, a) {
+	if !isRedisAvailable(t) {
 		t.Skip("Redis is not available")
 	}
+	a := setupTestAuth(t, withRedisOption(t), auth.WithRefreshToken(1*time.Hour, 32))
 
-	_ = a.RefreshTokenInit(auth.RefreshTokenConfig{
-		Expiry:      1 * time.Hour,
-		TokenLength: 32,
-	})
+	userID := "redis-user-3@example.com"
+	if err := a.RegisterUser(context.Background(), userID, "TestP@ssword3!"); err != nil {
+		t.Fatalf("failed to register user: %v", err)
+	}
+	token1, _ := a.GenerateRefreshToken(context.Background(), userID)
+	token2, _ := a.GenerateRefreshToken(context.Background(), userID)
 
-	userID := "user_789"
-	_ = a.RegisterUser(userID, "password789")
-	token1, _ := a.GenerateRefreshToken(userID)
-	token2, _ := a.GenerateRefreshToken(userID)
+	if err := a.RegisterUser(context.Background(), "redis-other@example.com", "TestP@ssword4!"); err != nil {
+		t.Fatalf("failed to register other user: %v", err)
+	}
+	otherToken, _ := a.GenerateRefreshToken(context.Background(), "redis-other@example.com")
 
-	_ = a.RegisterUser("user_other", "password_other")
-	otherToken, _ := a.GenerateRefreshToken("user_other")
-
-	err := a.RevokeAllUserRefreshTokens(userID)
+	err := a.RevokeAllUserRefreshTokens(context.Background(), userID)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	if _, err := a.ValidateRefreshToken(token1); err == nil {
+	if _, err := a.ValidateRefreshToken(context.Background(), token1); err == nil {
 		t.Error("expected token1 to be invalid after mass revocation")
 	}
-	if _, err := a.ValidateRefreshToken(token2); err == nil {
+	if _, err := a.ValidateRefreshToken(context.Background(), token2); err == nil {
 		t.Error("expected token2 to be invalid after mass revocation")
 	}
 
-	if uid, err := a.ValidateRefreshToken(otherToken); err != nil || uid != "user_other" {
+	if uid, err := a.ValidateRefreshToken(context.Background(), otherToken); err != nil || uid != "redis-other@example.com" {
 		t.Errorf("expected other user's token to remain valid, got err: %v", err)
 	}
 }
+
+// fix: add this in the new test series: test deleting a user with Redis enabled immediately invalidates their cached refresh tokens
+// fix: add this in the new test series: verify GenerateRefreshToken respects revoked_refresh markers and propagates Redis errors
+// fix: add this in the new test series: verify atomic Lua token invalidation and user-wide revocation barrier prevent stale cache fills

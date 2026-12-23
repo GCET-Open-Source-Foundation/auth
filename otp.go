@@ -1,28 +1,18 @@
 package auth
 
 import (
+	"context"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/mail"
+	"strings"
 	"time"
-
-	"github.com/GCET-Open-Source-Foundation/auth/email"
 )
-
-/* OTPInit configures the OTP settings. If values are 0, defaults are used. */
-func (a *Auth) OTPInit(length int, expiry time.Duration) error {
-	if length < 4 || length > 10 {
-		return fmt.Errorf("%w: length %d (must be between 4 and 10)", ErrInvalidInput, length)
-	}
-	if expiry <= 0 {
-		return fmt.Errorf("%w: expiry %v", ErrInvalidInput, expiry)
-	}
-
-	a.otpLength = length
-	a.otpExpiry = expiry
-	return nil
-}
 
 /* Helper: Generates a secure random number based on the configured OTP length */
 func (a *Auth) generateOTP() (string, error) {
@@ -45,17 +35,35 @@ func (a *Auth) generateOTP() (string, error) {
 }
 
 /*
+ * computeOTPHash returns the HMAC-SHA256 of code keyed
+ * with the dedicated OTP pepper.
+ */
+func (a *Auth) computeOTPHash(code string) (string, error) {
+	/*
+	 * An empty pepper indicates that WithOTP was not configured.
+	 * WithOTP enforces a minimum pepper length of 32 bytes.
+	 */
+	if len(a.otpPepper) == 0 {
+		return "", ErrOtpPepperNotInitialized
+	}
+	mac := hmac.New(sha256.New, a.otpPepper)
+	mac.Write([]byte(code))
+	return hex.EncodeToString(mac.Sum(nil)), nil
+}
+
+/*
 SendOTP generates an OTP, saves it to the DB (upsert), and emails it.
 Usage: auth.SendOTP("user@example.com")
 */
-func (a *Auth) SendOTP(userEmail string) error {
-	if _, err := mail.ParseAddress(userEmail); err != nil {
+func (a *Auth) SendOTP(ctx context.Context, userEmail string) error {
+	addr, err := mail.ParseAddress(userEmail)
+	if err != nil {
 		return ErrInvalidEmail
 	}
-	if a.Conn == nil {
+	if a.storage == nil {
 		return ErrNotInitialized
 	}
-	if a.smtpHost == "" {
+	if a.emailSender == nil {
 		return ErrSMTPNotInitialized
 	}
 
@@ -65,34 +73,32 @@ func (a *Auth) SendOTP(userEmail string) error {
 		return fmt.Errorf("failed to generate OTP: %w", err)
 	}
 
-	/* 2. Set Expiry (Uses the config field instead of hardcoded value) */
+	/* 2. Set Expiry in UTC (Uses the config field instead of hardcoded value) */
 	if a.otpExpiry <= 0 {
 		return fmt.Errorf("%w: duration %v", ErrInvalidInput, a.otpExpiry)
 	}
-	expiry := time.Now().Add(a.otpExpiry)
-	/* 3. Upsert into DB (Update if email exists, Insert if new) */
-	query := `
-		INSERT INTO otps (email, code, expires_at) 
-		VALUES ($1, $2, $3)
-		ON CONFLICT (email) 
-		DO UPDATE SET code = $2, expires_at = $3
-	`
-	_, err = a.Conn.Exec(a.ctx, query, userEmail, code, expiry)
+	expiry := time.Now().UTC().Add(a.otpExpiry)
+
+	/* 3. Hash the OTP before storage — plaintext codes must never reach the database. */
+	hashedCode, err := a.computeOTPHash(code)
 	if err != nil {
+		return fmt.Errorf("error hashing the otp: %w", err)
+	}
+
+	/* 4. Upsert into DB */
+	if err := a.storage.InsertOTP(ctx, addr.Address, hashedCode, expiry); err != nil {
 		return fmt.Errorf("db error saving OTP: %w", err)
 	}
 
-	/* 4. Send Email */
+	/* 5. Send Email */
 	subject := "Your Verification Code"
 	/* Format to '5 minutes' instead of '5m0s' */
 	minutes := int(a.otpExpiry.Minutes())
 	body := fmt.Sprintf("Your OTP is: %s\n\nValid for %d minutes.", code, minutes)
-	err = email.Send(
-		a.smtpHost, a.smtpPort,
-		a.smtpEmail, a.smtpPassword,
-		userEmail, subject, body,
-	)
+	smtpRecipient := strings.Trim((&mail.Address{Address: addr.Address}).String(), "<>")
+	err = a.emailSender.SendEmail(ctx, smtpRecipient, subject, body)
 	if err != nil {
+		_, _ = a.storage.ConsumeOTP(ctx, addr.Address, hashedCode)
 		return fmt.Errorf("failed to send email: %w", err)
 	}
 
@@ -102,49 +108,51 @@ func (a *Auth) SendOTP(userEmail string) error {
 /*
 VerifyOTP checks if the code is correct and not expired.
 If valid, it deletes the OTP to prevent reuse.
+Fix: Once the new tests are merged, we must add
+the concurrent usage tests in that.
 */
-func (a *Auth) VerifyOTP(userEmail, inputCode string) error {
-	if _, err := mail.ParseAddress(userEmail); err != nil {
+func (a *Auth) VerifyOTP(ctx context.Context, userEmail, inputCode string) error {
+	addr, err := mail.ParseAddress(userEmail)
+	if err != nil {
 		return ErrInvalidEmail
 	}
-	if a.Conn == nil {
+	if a.storage == nil {
 		return ErrDatabaseUnavailable
 	}
 
-	var storedCode string
-	var expiry time.Time
-
-	/* Get the OTP */
-	query := "SELECT code, expires_at FROM otps WHERE email = $1"
-	err := a.Conn.QueryRow(a.ctx, query, userEmail).Scan(&storedCode, &expiry)
+	inputHash, err := a.computeOTPHash(inputCode)
 	if err != nil {
-		return ErrInvalidOTP /* OTP not found */
+		return fmt.Errorf("error hashing the otp: %w", err)
 	}
 
-	/* Check match and expiry */
-	if storedCode != inputCode {
-		return ErrInvalidOTP
+	expiry, err := a.storage.ConsumeOTP(ctx, addr.Address, inputHash)
+	if err != nil {
+		if errors.Is(err, ErrOTPNotFound) {
+			return ErrInvalidOTP
+		}
+		return fmt.Errorf("%w: %v", ErrDatabaseUnavailable, err)
 	}
+
 	if time.Now().After(expiry) {
 		return ErrOTPExpired
 	}
 
-	/* Valid! Delete it. */
-	_, _ = a.Conn.Exec(a.ctx, "DELETE FROM otps WHERE email = $1", userEmail)
 	return nil
 }
 
 /*
-startOTPCleanup is an internal function that runs in the background.
-It periodically deletes expired OTPs from the database.
+startBackgroundCleanup runs in the background and periodically deletes expired
+OTPs and refresh tokens from the database.
 The cleanup cycle is fixed (5 minutes) to ensure consistent performance
-regardless of the configured OTP expiration duration.
+regardless of the configured expiration durations.
 */
-func (a *Auth) startOTPCleanup() {
+func (a *Auth) startBackgroundCleanup(ctx context.Context) {
 	/* Fixed 5-minute interval to prevent DB stress */
 	ticker := time.NewTicker(5 * time.Minute)
+	a.bgWG.Add(1)
 
 	go func() {
+		defer a.bgWG.Done()
 		/* Ensure the ticker stops when we exit to prevent leaks */
 		defer ticker.Stop()
 
@@ -152,11 +160,12 @@ func (a *Auth) startOTPCleanup() {
 			select {
 			case <-ticker.C:
 				/* The Timer ticked: Do the work */
-				if a.Conn != nil {
-					_, _ = a.Conn.Exec(a.ctx, "DELETE FROM otps WHERE expires_at < NOW()")
+				if a.storage != nil {
+					_ = a.storage.CleanupExpiredOTPs(ctx)
+					_ = a.CleanupExpiredRefreshTokens(ctx)
 				}
 
-			case <-a.ctx.Done():
+			case <-ctx.Done():
 				/* The Context was cancelled: STOP EVERYTHING */
 				/* This returns from the function, killing the goroutine "neatly" */
 				return
@@ -165,47 +174,41 @@ func (a *Auth) startOTPCleanup() {
 	}()
 }
 
-func (a *Auth) OTPExists(userEmail string) (bool, error) {
-	if _, err := mail.ParseAddress(userEmail); err != nil {
+func (a *Auth) OTPExists(ctx context.Context, userEmail string) (bool, error) {
+	addr, err := mail.ParseAddress(userEmail)
+	if err != nil {
 		return false, ErrInvalidEmail
 	}
-	if a.Conn == nil {
+	if a.storage == nil {
 		return false, ErrDatabaseUnavailable
 	}
 
-	var exists bool
-	query := "SELECT EXISTS(SELECT 1 FROM otps WHERE email = $1 AND expires_at > NOW())"
-	err := a.Conn.QueryRow(a.ctx, query, userEmail).Scan(&exists)
+	_, expiry, err := a.storage.GetOTP(ctx, addr.Address)
 	if err != nil {
+		if errors.Is(err, ErrOTPNotFound) {
+			return false, nil
+		}
 		return false, fmt.Errorf("%w: %v", ErrDatabaseUnavailable, err)
 	}
 
-	return exists, nil
+	if time.Now().After(expiry) {
+		return false, nil
+	}
+
+	return true, nil
 }
 
-func (a *Auth) ListActiveOTPs(limit, offset int) ([]string, error) {
-	if a.Conn == nil {
+func (a *Auth) ListActiveOTPs(ctx context.Context, limit, offset int) ([]string, error) {
+	if limit <= 0 || offset < 0 {
+		return nil, ErrInvalidInput
+	}
+	if a.storage == nil {
 		return nil, ErrDatabaseUnavailable
 	}
 
-	query := "SELECT email FROM otps WHERE expires_at > NOW() LIMIT $1 OFFSET $2"
-	rows, err := a.Conn.Query(a.ctx, query, limit, offset)
+	emails, err := a.storage.ListActiveOTPs(ctx, limit, offset)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrDatabaseUnavailable, err)
-	}
-	defer rows.Close()
-
-	var emails []string
-	for rows.Next() {
-		var email string
-		if err := rows.Scan(&email); err != nil {
-			return nil, fmt.Errorf("failed to scan email: %w", err)
-		}
-		emails = append(emails, email)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("row iteration error: %w", err)
 	}
 
 	return emails, nil

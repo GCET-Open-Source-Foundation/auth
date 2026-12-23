@@ -3,7 +3,6 @@ package tests
 import (
 	"context"
 	"testing"
-	"time"
 
 	auth "github.com/GCET-Open-Source-Foundation/auth"
 )
@@ -11,72 +10,42 @@ import (
 /* ======================== Init / Close ======================== */
 
 /*
-TestInitEmptyInputs verifies that Init rejects empty required fields.
+TestInitEmptyInputs verifies that Auth Options reject empty required fields.
 */
 func TestInitEmptyInputs(t *testing.T) {
-	ctx := context.Background()
-
-	if _, err := auth.Init(ctx, 5432, "", "pass", "dbname", "localhost"); err == nil {
-		t.Error("expected error for empty dbUser")
-	}
-	if _, err := auth.Init(ctx, 5432, "user", "pass", "", "localhost"); err == nil {
-		t.Error("expected error for empty dbName")
-	}
-	if _, err := auth.Init(ctx, 5432, "user", "pass", "dbname", ""); err == nil {
-		t.Error("expected error for empty host")
+	/* WithStorage is tested separately, but let's test WithSMTP directly or via New. */
+	if err := auth.WithStorage(nil)(new(auth.Auth)); err == nil {
+		t.Error("expected error for nil storage")
 	}
 }
 
 /*
-TestInitBadConnection verifies that Init fails gracefully with a bad database connection.
-*/
-func TestInitBadConnection(t *testing.T) {
-	ctx := context.Background()
-
-	_, err := auth.Init(ctx, 9999, "nobody", "wrong", "noexist", "127.0.0.1")
-	if err == nil {
-		t.Error("expected error for bad database connection")
-	}
-}
-
-/*
-TestSMTPInitEmptyInputs verifies that SMTPInit rejects empty fields.
+TestSMTPInitEmptyInputs verifies that WithSMTP rejects empty fields.
 */
 func TestSMTPInitEmptyInputs(t *testing.T) {
-	a := auth.NewBareAuth()
+	ctx := context.Background()
 
-	if err := a.SMTPInit("", "pass", "host", "587"); err == nil {
+	if _, err := auth.New(ctx, auth.WithSMTP("", "pass", "host", "587")); err == nil {
 		t.Error("expected error for empty email")
 	}
-	if err := a.SMTPInit("user@test.com", "", "host", "587"); err == nil {
+	if _, err := auth.New(ctx, auth.WithSMTP("user@test.com", "", "host", "587")); err == nil {
 		t.Error("expected error for empty password")
 	}
-	if err := a.SMTPInit("user@test.com", "pass", "", "587"); err == nil {
+	if _, err := auth.New(ctx, auth.WithSMTP("user@test.com", "pass", "", "587")); err == nil {
 		t.Error("expected error for empty host")
 	}
-	if err := a.SMTPInit("user@test.com", "pass", "host", ""); err == nil {
+	if _, err := auth.New(ctx, auth.WithSMTP("user@test.com", "pass", "host", "")); err == nil {
 		t.Error("expected error for empty port")
 	}
 }
 
 /*
-TestSMTPInitInvalidEmail verifies that SMTPInit rejects malformed emails.
-*/
-func TestSMTPInitInvalidEmail(t *testing.T) {
-	a := auth.NewBareAuth()
-
-	if err := a.SMTPInit("not-an-email", "pass", "host", "587"); err == nil {
-		t.Error("expected error for invalid email")
-	}
-}
-
-/*
-TestSMTPInitValid verifies that SMTPInit accepts valid input.
+TestSMTPInitValid verifies that WithSMTP accepts valid input.
 */
 func TestSMTPInitValid(t *testing.T) {
-	a := auth.NewBareAuth()
+	ctx := context.Background()
 
-	if err := a.SMTPInit("user@example.com", "password", "smtp.example.com", "587"); err != nil {
+	if _, err := auth.New(ctx, auth.WithSMTP("user@example.com", "password", "smtp.example.com", "587")); err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
 }
@@ -85,91 +54,30 @@ func TestSMTPInitValid(t *testing.T) {
 TestCloseDoesNotPanic verifies that Close does not panic on a freshly init'd Auth.
 */
 func TestCloseDoesNotPanic(t *testing.T) {
-	a := auth.NewBareAuth()
+	a, _ := auth.New(context.Background())
 	a.Close()
-}
-
-/* ======================== OTP Config ======================== */
-
-/*
-TestOTPInitValid verifies that OTPInit accepts valid config.
-*/
-func TestOTPInitValid(t *testing.T) {
-	a := auth.NewBareAuth()
-
-	if err := a.OTPInit(8, 10*time.Minute); err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-}
-
-/*
-TestOTPInitInvalid verifies that OTPInit rejects bad config.
-*/
-func TestOTPInitInvalid(t *testing.T) {
-	a := auth.NewBareAuth()
-
-	if err := a.OTPInit(3, 5*time.Minute); err == nil {
-		t.Error("expected error for length < 4")
-	}
-	if err := a.OTPInit(11, 5*time.Minute); err == nil {
-		t.Error("expected error for length > 10")
-	}
-	if err := a.OTPInit(6, -1*time.Minute); err == nil {
-		t.Error("expected error for negative expiry")
-	}
-	if err := a.OTPInit(6, 0); err == nil {
-		t.Error("expected error for zero expiry")
-	}
 }
 
 /* ======================== Refresh Token Config ======================== */
 
 /*
-TestRefreshTokenInitValid verifies that RefreshTokenInit accepts valid config.
-*/
-func TestRefreshTokenInitValid(t *testing.T) {
-	a := auth.NewBareAuth()
-
-	err := a.RefreshTokenInit(auth.RefreshTokenConfig{
-		Expiry:      7 * 24 * time.Hour,
-		TokenLength: 32,
-	})
-	if err != nil {
-		t.Errorf("unexpected error: %v", err)
-	}
-}
-
-/*
-TestRefreshTokenInitInvalid verifies that RefreshTokenInit rejects bad config.
-*/
-func TestRefreshTokenInitInvalid(t *testing.T) {
-	a := auth.NewBareAuth()
-
-	if err := a.RefreshTokenInit(auth.RefreshTokenConfig{Expiry: 0}); err == nil {
-		t.Error("expected error for zero expiry")
-	}
-	if err := a.RefreshTokenInit(auth.RefreshTokenConfig{Expiry: -time.Hour}); err == nil {
-		t.Error("expected error for negative expiry")
-	}
-}
-
-/*
-TestRefreshTokenEmptyInputs verifies that empty inputs are rejected.
+TestRefreshTokenEmptyInputs verifies that empty inputs are rejected by Refresh Token methods.
 */
 func TestRefreshTokenEmptyInputs(t *testing.T) {
-	a := auth.NewBareAuth()
-	_ = a.RefreshTokenInit(auth.RefreshTokenConfig{Expiry: time.Hour})
+	a, _ := auth.New(context.Background())
 
-	if _, err := a.GenerateRefreshToken(""); err == nil {
+	if _, err := a.GenerateRefreshToken(context.Background(), ""); err == nil {
 		t.Error("expected error for empty userID")
 	}
-	if _, err := a.ValidateRefreshToken(""); err == nil {
+	if _, err := a.ValidateRefreshToken(context.Background(), ""); err == nil {
 		t.Error("expected error for empty token")
 	}
-	if err := a.RevokeRefreshToken(""); err == nil {
+	if err := a.RevokeRefreshToken(context.Background(), ""); err == nil {
 		t.Error("expected error for empty token")
 	}
-	if err := a.RevokeAllUserRefreshTokens(""); err == nil {
+	if err := a.RevokeAllUserRefreshTokens(context.Background(), ""); err == nil {
 		t.Error("expected error for empty userID")
 	}
 }
+
+// fix: add this in the new test series: test invalid OTP lengths in WithOTP, MinLength > MaxLength in WithPasswordPolicy, WithRefreshToken length < 16, ListUsers/ListActiveOTPs bounds, rune MinLength, and Close waiting for background cleanup

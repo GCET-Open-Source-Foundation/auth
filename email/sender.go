@@ -3,6 +3,7 @@ package email
 import (
 	"fmt"
 	"net/smtp"
+	"strings"
 )
 
 /*
@@ -10,6 +11,10 @@ Send is a helper function that uses the SMTP protocol to send a message.
 It handles the authentication and message formatting.
 */
 func Send(host, port, fromEmail, password, toEmail, subject, body string) error {
+	if strings.ContainsAny(toEmail, "\r\n") || strings.ContainsAny(subject, "\r\n") {
+		return fmt.Errorf("invalid email header: CR and LF characters are not allowed")
+	}
+
 	/* Set up authentication information. */
 	auth := smtp.PlainAuth("", fromEmail, password, host)
 
